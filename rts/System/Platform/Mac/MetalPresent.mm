@@ -6,8 +6,15 @@
 #import <CoreGraphics/CoreGraphics.h>  // CGColorSpaceCreateWithName (perf-pin colorspace)
 
 #include "MetalPresent.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <vector>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 // Written to be MRC-safe (no ARC assumptions): long-lived objects come from
@@ -335,6 +342,195 @@ void MacMetalPresent_PresentBGRA(int w, int h, const void* pixels, bool flipY)
 	[cb commit];
 }
 
+// ---- Display pacing + presentation statistics --------------------------------
+//
+// Pacing (VSync != 0): the main thread waits in PaceWait, at the end of
+// PresentFrame, while too many presents are queued. A present takes a token at
+// dispatch and returns it from its presented handler, or from the nil-drawable
+// path. Tokens carry the generation they were taken in: a suspend bumps the
+// generation, so a stale token is never returned twice. Budget drops take no
+// token.
+//
+// Stats (SPRING_MAC_PRESENT_STATS=1): the same handler records presentedTime
+// (intervals, input-to-glass latency). Nothing is collected when unset.
+static std::mutex              g_paceMutex;
+static std::condition_variable g_paceCV;
+static std::atomic<bool>       g_paceOn{false};  // enabled && !perf pin
+static int                     g_paceMaxInFlight = 2;
+static int                     g_paceInFlight    = 0;
+static uint64_t                g_paceGen         = 0;
+static bool                    g_paceSuspended   = false;
+static CFTimeInterval          g_presentInputT   = 0.0;
+
+static bool StatsOn()
+{
+	static const bool s_on = (getenv("SPRING_MAC_PRESENT_STATS") != nullptr);
+	return s_on;
+}
+
+static std::mutex              g_statMutex;
+static uint64_t                g_statShown       = 0;
+static uint64_t                g_statDropped     = 0;
+static CFTimeInterval          g_statLastShownT  = 0.0;
+static std::vector<double>     g_statIntervalsMs;
+static std::vector<double>     g_statLatencyMs;
+static const size_t            kStatSampleCap    = 8192; // bounds memory if never drained
+
+static void StatDropped()
+{
+	if (!StatsOn())
+		return;
+	std::lock_guard<std::mutex> lk(g_statMutex);
+	++g_statDropped;
+}
+
+// Takes a pace token when pacing is on. Returns the generation to release
+// against. Main thread, right before dispatch_async.
+static uint64_t PaceTake(bool& tokened)
+{
+	std::lock_guard<std::mutex> lk(g_paceMutex);
+	tokened = g_paceOn.load(std::memory_order_relaxed);
+	if (tokened)
+		++g_paceInFlight;
+	return g_paceGen;
+}
+
+// Returns a token taken by PaceTake when its present never reached the handler.
+static void PaceRelease(uint64_t gen, bool tokened)
+{
+	std::lock_guard<std::mutex> lk(g_paceMutex);
+	if (tokened && gen == g_paceGen && g_paceInFlight > 0) {
+		--g_paceInFlight;
+		g_paceCV.notify_all();
+	}
+}
+
+// Presented-handler body; runs on a Core Animation thread.
+static void OnPresented(CFTimeInterval presentedT, CFTimeInterval inputT, uint64_t gen, bool tokened)
+{
+	{
+		std::lock_guard<std::mutex> lk(g_paceMutex);
+		if (tokened && gen == g_paceGen && g_paceInFlight > 0)
+			--g_paceInFlight;
+		// any present reaching the glass ends a suspension
+		g_paceSuspended = false;
+		g_paceCV.notify_all();
+	}
+	if (StatsOn()) {
+		std::lock_guard<std::mutex> lk(g_statMutex);
+		if (presentedT > 0.0) {
+			++g_statShown;
+			if (g_statLastShownT > 0.0 && presentedT > g_statLastShownT &&
+			    g_statIntervalsMs.size() < kStatSampleCap)
+				g_statIntervalsMs.push_back((presentedT - g_statLastShownT) * 1000.0);
+			g_statLastShownT = presentedT;
+			if (inputT > 0.0 && presentedT > inputT && g_statLatencyMs.size() < kStatSampleCap)
+				g_statLatencyMs.push_back((presentedT - inputT) * 1000.0);
+		} else {
+			++g_statDropped; // presentedTime == 0: not shown
+		}
+	}
+}
+
+// Registers the presented handler. Must run before presentDrawable.
+static void TrackPresent(id<CAMetalDrawable> drawable, uint64_t gen, bool tokened, CFTimeInterval inputT)
+{
+	[drawable addPresentedHandler:^(id<MTLDrawable> d) {
+		OnPresented([d presentedTime], inputT, gen, tokened);
+	}];
+}
+
+void MacMetalPresent_SetPacing(int enabled, int maxInFlight)
+{
+	std::lock_guard<std::mutex> lk(g_paceMutex);
+	g_paceMaxInFlight = std::clamp(maxInFlight, 1, 2);
+	g_paceOn.store(enabled != 0 && !PerfPinActive(), std::memory_order_relaxed);
+	g_paceCV.notify_all();
+}
+
+void MacMetalPresent_PaceWait(void)
+{
+	if (!g_paceOn.load(std::memory_order_relaxed))
+		return;
+	std::unique_lock<std::mutex> lk(g_paceMutex);
+	if (g_paceSuspended || g_paceInFlight < g_paceMaxInFlight)
+		return;
+	const bool landed = g_paceCV.wait_for(lk, std::chrono::milliseconds(100), [] {
+		return !g_paceOn.load(std::memory_order_relaxed) || g_paceInFlight < g_paceMaxInFlight;
+	});
+	if (!landed) {
+		// No present landed in time (occluded window, sleeping display, no
+		// handler): stop waiting, forget the outstanding tokens, and run unpaced
+		// until a presented handler fires.
+		g_paceSuspended = true;
+		g_paceInFlight  = 0;
+		++g_paceGen;
+		static uint64_t s_timeouts = 0;
+		++s_timeouts;
+		if ((s_timeouts & (s_timeouts - 1)) == 0) // log 1,2,4,8,...
+			fprintf(stderr, "[MetalPresent] pacing wait timed out (100 ms) — unpaced until a present lands, x%llu\n",
+			        (unsigned long long)s_timeouts);
+	}
+}
+
+double MacMetalPresent_FrameStart(void)
+{
+	return CACurrentMediaTime();
+}
+
+void MacMetalPresent_SetPresentInputTime(double t)
+{
+	g_presentInputT = t;
+}
+
+static double PercentileOf(const std::vector<double>& sorted, double p)
+{
+	if (sorted.empty())
+		return 0.0;
+	const size_t idx = (size_t)(p * (double)(sorted.size() - 1) + 0.5);
+	return sorted[std::min(idx, sorted.size() - 1)];
+}
+
+void MacMetalPresent_DrainStats(MacMetalPresentStats* out)
+{
+	if (out == nullptr)
+		return;
+	std::memset(out, 0, sizeof(*out));
+
+	std::vector<double> iv, lt;
+	{
+		std::lock_guard<std::mutex> lk(g_statMutex);
+		out->shown   = g_statShown;
+		out->dropped = g_statDropped;
+		g_statShown = 0;
+		g_statDropped = 0;
+		iv.swap(g_statIntervalsMs);
+		lt.swap(g_statLatencyMs);
+	}
+
+	out->intervalCount = iv.size();
+	if (!iv.empty()) {
+		std::sort(iv.begin(), iv.end());
+		double sum = 0.0;
+		for (double v : iv)
+			sum += v;
+		out->intervalMeanMs = sum / (double)iv.size();
+		out->intervalP50Ms  = PercentileOf(iv, 0.50);
+		out->intervalP95Ms  = PercentileOf(iv, 0.95);
+		out->intervalMaxMs  = iv.back();
+	}
+
+	out->latencyCount = lt.size();
+	if (!lt.empty()) {
+		std::sort(lt.begin(), lt.end());
+		double sum = 0.0;
+		for (double v : lt)
+			sum += v;
+		out->latencyMeanMs = sum / (double)lt.size();
+		out->latencyP95Ms  = PercentileOf(lt, 0.95);
+	}
+}
+
 static void ReleaseIOSurfaceBacking()
 {
     if (g_ioLocked && g_ioSurface[g_ioCur]) {
@@ -482,6 +678,7 @@ void MacMetalPresent_PresentIOSurface(bool flipY)
     // nextDrawable (measured 12ms there = a hard 60fps cap on light scenes).
     if (dispatch_semaphore_wait(g_presentBudget, DISPATCH_TIME_NOW) != 0) {
         g_presentSkips++;
+        StatDropped();
         if ((g_presentSkips & (g_presentSkips - 1)) == 0) // log 1,2,4,8,...
             fprintf(stderr, "[MetalPresent] dropped present (compositor 2 behind) x%llu\n",
                     (unsigned long long)g_presentSkips);
@@ -491,6 +688,12 @@ void MacMetalPresent_PresentIOSurface(bool flipY)
 
     id<MTLTexture> tex = g_ioTexture[g_ioCur];
     id<MTLRenderPipelineState> pso = flipY ? g_presentPSO_flip : g_presentPSO;
+    const bool track = g_paceOn.load(std::memory_order_relaxed) || StatsOn();
+    bool tokened = false;
+    uint64_t gen = 0;
+    const CFTimeInterval inputT = g_presentInputT;
+    if (track)
+        gen = PaceTake(tokened);
     dispatch_async(g_presentQueue, ^{
         id<CAMetalDrawable> drawable = [g_layer nextDrawable];
         if (drawable == nil) {
@@ -507,6 +710,10 @@ void MacMetalPresent_PresentIOSurface(bool flipY)
                                  : (g_layer.contentsScale > 0 ? g_layer.contentsScale : 1.0);
             if (lb.width > 0 && lb.height > 0)
                 g_layer.drawableSize = CGSizeMake(lb.width * cs, lb.height * cs);
+            if (track) {
+                PaceRelease(gen, tokened);
+                StatDropped();
+            }
             dispatch_semaphore_signal(g_presentBudget);
             return;
         }
@@ -523,6 +730,8 @@ void MacMetalPresent_PresentIOSurface(bool flipY)
         [enc setFragmentSamplerState:g_linearSampler atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
+        if (track)
+            TrackPresent(drawable, gen, tokened, inputT);
         [cb presentDrawable:drawable];
         [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull c) {
             dispatch_semaphore_signal(g_presentBudget);
@@ -621,6 +830,7 @@ bool MacMetalPresent_PresentPixelBuffer(void* base, size_t len, int w, int h,
     // same budget-2 drop policy as the IOSurface path (see PresentIOSurface)
     if (dispatch_semaphore_wait(g_presentBudget, DISPATCH_TIME_NOW) != 0) {
         g_presentSkips++;
+        StatDropped();
         if ((g_presentSkips & (g_presentSkips - 1)) == 0)
             fprintf(stderr, "[MetalPresent] dropped present (compositor 2 behind) x%llu\n",
                     (unsigned long long)g_presentSkips);
@@ -629,6 +839,12 @@ bool MacMetalPresent_PresentPixelBuffer(void* base, size_t len, int w, int h,
 
     struct { uint32_t w, h, rgba; } bufSrc = { (uint32_t)w, (uint32_t)h, srcRGBA ? 1u : 0u };
     id<MTLRenderPipelineState> pso = flipY ? g_pbPSO_flip : g_pbPSO;
+    const bool track = g_paceOn.load(std::memory_order_relaxed) || StatsOn();
+    bool tokened = false;
+    uint64_t gen = 0;
+    const CFTimeInterval inputT = g_presentInputT;
+    if (track)
+        gen = PaceTake(tokened);
     dispatch_async(g_presentQueue, ^{
         id<CAMetalDrawable> drawable = [g_layer nextDrawable];
         if (drawable == nil) {
@@ -648,6 +864,10 @@ bool MacMetalPresent_PresentPixelBuffer(void* base, size_t len, int w, int h,
                                  : (g_layer.contentsScale > 0 ? g_layer.contentsScale : 1.0);
             if (lb.width > 0 && lb.height > 0)
                 g_layer.drawableSize = CGSizeMake(lb.width * cs, lb.height * cs);
+            if (track) {
+                PaceRelease(gen, tokened);
+                StatDropped();
+            }
             dispatch_semaphore_signal(g_presentBudget);
             return;
         }
@@ -663,6 +883,8 @@ bool MacMetalPresent_PresentPixelBuffer(void* base, size_t len, int w, int h,
         [enc setFragmentBytes:&bufSrc length:sizeof(bufSrc) atIndex:1];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [enc endEncoding];
+        if (track)
+            TrackPresent(drawable, gen, tokened, inputT);
         [cb presentDrawable:drawable];
         [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull c) {
             dispatch_semaphore_signal(g_presentBudget);

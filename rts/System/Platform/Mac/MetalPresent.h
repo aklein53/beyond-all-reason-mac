@@ -12,6 +12,7 @@
 // the window's CAMetalLayer drawable via Metal, so something actually appears.
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -62,6 +63,43 @@ bool MacMetalPresent_PresentPixelBuffer(void* base, size_t len, int w, int h,
 // Drop all cached MTLBuffer wraps after draining in-flight presents. MUST be
 // called before the caller unmaps/deletes the underlying PBOs (resize).
 void MacMetalPresent_InvalidatePixelBuffers(void);
+
+// Display pacing (VSync != 0 on macOS).
+//
+// SetPacing: enabled = block the main thread in PaceWait while presents in
+// flight >= maxInFlight (clamped to 1..2). Ignored (never paced) under
+// SPRING_MAC_PERF_PIN. Safe to call before MacMetalPresent_Init.
+void MacMetalPresent_SetPacing(int enabled, int maxInFlight);
+// Called on the main thread at the end of PresentFrame, after the present was
+// queued. Waits at most 100 ms, then suspends pacing until a presented
+// handler fires. No-op when pacing is off.
+void MacMetalPresent_PaceWait(void);
+// Called as the last action of PresentFrame. Returns the CACurrentMediaTime
+// stamp of the input sample that drives the NEXT frame (the engine polls
+// input right after SwapBuffers returns).
+double MacMetalPresent_FrameStart(void);
+// Input sample time of the frame about to be presented; read at dispatch and
+// carried with the present for the input-to-glass statistic. Call before each
+// present; 0 = unknown (sample skipped).
+void MacMetalPresent_SetPresentInputTime(double t);
+
+// Presentation statistics (SPRING_MAC_PRESENT_STATS=1). Samples are collected
+// only when that env var is set; MacMetalPresent_DrainStats returns the
+// window since the previous drain and clears it. Times in milliseconds.
+typedef struct MacMetalPresentStats {
+	uint64_t shown;             // presents with presentedTime != 0
+	uint64_t dropped;           // budget drops, nil drawables, presentedTime == 0
+	uint64_t intervalCount;     // consecutive shown-present gaps
+	double   intervalMeanMs;
+	double   intervalP50Ms;
+	double   intervalP95Ms;
+	double   intervalMaxMs;
+	uint64_t latencyCount;      // shown presents with a known input time
+	double   latencyMeanMs;     // input sample -> presentedTime
+	double   latencyP95Ms;
+} MacMetalPresentStats;
+
+void MacMetalPresent_DrainStats(MacMetalPresentStats* out);
 
 #ifdef __cplusplus
 }

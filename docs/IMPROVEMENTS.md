@@ -133,11 +133,12 @@ reducing what is drawn.
 - **Result:** ~+1.2–1.3 fps de-trended on the sim-bound cell (same n=10
   protocol) and the worst-case floor 13–14 → 17–18 fps (~+30%).
 
-### 8. Display pacing: frames were presented uncapped, so the panel judders
+### 8. Display pacing: frames were presented uncapped, adding input lag
 
-- **Symptom:** on a 60 Hz panel, frame times alternate and presents drop
-  unevenly (judder), and input lags behind the picture. GPU and present
-  queues stay full.
+- **Symptom:** input lags behind the picture. The engine renders more frames
+  than a 60 Hz panel can show, about half are dropped, and the GPU and
+  present queues stay full. Frames reach the panel at an even 16.7 ms either
+  way; uneven motion from the dropped frames is likely but not measured.
 - **Root cause:** `VSync` does nothing on this stack. The GL context is a
   surfaceless EGL pbuffer, so `SDL_GL_SetSwapInterval` fails, and the manual
   Metal present path (MetalPresent.mm) has no pacing of its own. The engine
@@ -147,7 +148,7 @@ reducing what is drawn.
   The wait is on a counter of presents in flight, returned by each drawable's
   presented handler (not command-buffer completion). It is capped at 100 ms,
   then pacing is suspended until a present lands, so an occluded window or
-  sleeping display never stalls the simulation. Any nonzero `VSync` paces at
+  sleeping display should not keep stalling the simulation (not yet tested). Any nonzero `VSync` paces at
   the display rate. `VSync` 0 is unchanged. The engine default is -1, so pacing is on unless
   a player turns VSync off. `MacPresentQueue` sets how many
   presents may be in flight, and `MacPresentLag` sets the readback lag.

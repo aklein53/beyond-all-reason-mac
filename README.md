@@ -235,6 +235,8 @@ Config (springsettings.cfg):
 |---|---|---|
 | `MacPresentDirect` | 1 | Present shader reads the readback ring directly from unified memory; 0 = IOSurface staging path. Runtime-changeable. |
 | `MacWorkerQos` | 1 | Sync-pool ThreadPool workers request USER_INITIATED QoS (prefer the performance cluster). Runtime-changeable. |
+| `MacPresentLag` | 2 | Readback lag in frames between a frame's GPU pack and its present (1..2). Runtime-changeable. |
+| `MacPresentQueue` | 2 | Presents allowed in flight while display pacing is on (`VSync` != 0), 1..2. Runtime-changeable. |
 | `WindowTitle` | "" | Window title; `{version}` expands to the engine version. Empty = engine default. |
 
 Environment (support escape hatches; all default off/unset):
@@ -247,6 +249,7 @@ Environment (support escape hatches; all default off/unset):
 | `SPRING_ALLOW_SOFTWARE_GL=1` | Permit the llvmpipe/softpipe fallback instead of failing loudly. |
 | `SPRING_EGL_FULL_TEARDOWN=1` | Real EGL teardown at exit (debug the driver shutdown race; default is fast-exit). |
 | `SPRING_NO_STALL_LOG=1` | Silence the >150ms draw-gap stall log lines. |
+| `SPRING_MAC_PRESENT_STATS=1` | Log present statistics about every 5 s (`[MacPresent/stats]`: render/show rates, present intervals, input-to-glass latency). Zero cost when unset. |
 | `SPRING_MAC_STREAM_BUFFERING=n` | Stream-buffer ring depth 2..8 (default 3). |
 | `SPRING_LUAVAO_FORCE_RESTART=1` | Restore upstream primitive-restart behavior on list topologies. |
 | `KK_MATH_MODE=safe\|relaxed\|fast` | KosmicKrisp shader-compiler math mode (engine defaults it to `fast`). |

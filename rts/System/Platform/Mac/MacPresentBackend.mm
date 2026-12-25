@@ -43,8 +43,8 @@
 #endif
 
 CONFIG(int, MacPresentDirect).defaultValue(1).minimumValue(0).maximumValue(1).description("macOS: present shader reads the readback ring directly from unified memory (0 = IOSurface staging path). Runtime-changeable so perf A/B legs can share one seeked process.");
-CONFIG(int, MacPresentLag).defaultValue(2).minimumValue(1).maximumValue(2).description("macOS: readback lag in frames between a frame's GPU pack and its present (1..2). Runtime-changeable.");
-CONFIG(int, MacPresentQueue).defaultValue(2).minimumValue(1).maximumValue(2).description("macOS: presents allowed in flight while display pacing is on (VSync != 0), 1..2. Runtime-changeable.");
+CONFIG(int, MacPresentLag).defaultValue(1).minimumValue(1).maximumValue(2).description("macOS: readback lag in frames between a frame's GPU pack and its present (1..2). Runtime-changeable.");
+CONFIG(int, MacPresentQueue).defaultValue(2).minimumValue(1).maximumValue(2).description("macOS: presents allowed in flight while display pacing is on (VSync != 0), 1..2. 1 halves the frame rate on a 60 Hz panel. Runtime-changeable.");
 
 // A truly zero-copy present (render the engine FBO directly into the
 // IOSurface that Metal samples — no readback at all) is blocked on Mesa
@@ -110,14 +110,14 @@ struct PresentDirectObserver {
 PresentDirectObserver presentDirectObserver;
 
 // Pipelined readback depth: frames of present latency between the GPU pack
-// of a frame and its present. 2 is the certified default (IMPROVEMENTS.md);
+// of a frame and its present. 1 is the default (IMPROVEMENTS.md section 8);
 // it is runtime-selectable as MacPresentLag (1..2). Diagnostics builds can
 // override it (SPRING_MAC_PRESENT_LAG=0..3, 0 = synchronous readback of the
 // current frame: zero added latency, stalls until the GPU drains — a
 // latency-debugging tool); the env var wins over the config. Likewise the
 // GPU-pack ring can only be disabled (SPRING_MAC_PRESENT_GPUPACK=0, falling
 // back to the staging ring) in diagnostics builds.
-std::atomic<int> presentLag = {2};
+std::atomic<int> presentLag = {1};
 #ifdef SPRING_MAC_DIAGNOSTICS
 const bool presentLagEnvSet = []() -> bool {
 	if (const char* s = getenv("SPRING_MAC_PRESENT_LAG")) {

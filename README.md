@@ -235,8 +235,8 @@ Config (springsettings.cfg):
 |---|---|---|
 | `MacPresentDirect` | 1 | Present shader reads the readback ring directly from unified memory; 0 = IOSurface staging path. Runtime-changeable. |
 | `MacWorkerQos` | 1 | Sync-pool ThreadPool workers request USER_INITIATED QoS (prefer the performance cluster). Runtime-changeable. |
-| `MacPresentLag` | 2 | Readback lag in frames between a frame's GPU pack and its present (1..2). Runtime-changeable. |
-| `MacPresentQueue` | 2 | Presents allowed in flight while display pacing is on (`VSync` != 0), 1..2. Runtime-changeable. |
+| `MacPresentLag` | 1 | Readback lag in frames between a frame's GPU pack and its present (1..2). Runtime-changeable. |
+| `MacPresentQueue` | 2 | Presents allowed in flight while display pacing is on (`VSync` != 0), 1..2. 1 halves the frame rate on a 60 Hz panel. Runtime-changeable. |
 | `WindowTitle` | "" | Window title; `{version}` expands to the engine version. Empty = engine default. |
 
 Environment (support escape hatches; all default off/unset):

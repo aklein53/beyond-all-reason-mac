@@ -151,8 +151,15 @@ reducing what is drawn.
   the display rate. `VSync` 0 is unchanged. `MacPresentQueue` sets how many
   presents may be in flight, and `MacPresentLag` sets the readback lag.
   `SPRING_MAC_PRESENT_STATS=1` prints the pacing outcome to stderr.
-- **Result:** not yet measured. Defaults and the before/after numbers are
-  pending the benchmark runs.
+- **Result:** M5 MacBook Air, 60 Hz panel, one replay, first ~110 s of the
+  match, input poll to glass as reported by the presented handler:
+
+  | Setting | Rendered | Shown | Input to glass |
+  |---|---|---|---|
+  | `VSync` 0, lag 2 (old behavior) | 77-126/s | 60/s | 85-96 ms |
+  | paced, lag 2, queue 2 | 60/s | 60/s | 66 ms |
+  | paced, lag 1, queue 2 (default) | 60/s | 60/s | 50 ms |
+  | paced, lag 1, queue 1 | 30/s | 30/s | 66 ms |
 
 ## Determinism (the part that must never be exciting)
 

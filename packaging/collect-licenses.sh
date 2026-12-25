@@ -40,6 +40,8 @@ fi
     f=$(find "$SRC/rts/lib/$c" -maxdepth 2 -iname "LICENSE*" -o -maxdepth 2 -iname "COPYING*" 2>/dev/null | head -1)
     [ -n "$f" ] && { echo; echo "==== $c ===="; cat "$f"; }
   done
+  echo; echo "==== Brotli ===="
+  cat "$(brewdir brotli)/LICENSE" 2>/dev/null || echo "(see brotli source LICENSE)"
   echo; echo "==== Fontconfig ===="
   cat "$(brewdir fontconfig)/COPYING" 2>/dev/null || echo "(see fontconfig source COPYING)"
 } > "$DEST/MIT-collection.txt"

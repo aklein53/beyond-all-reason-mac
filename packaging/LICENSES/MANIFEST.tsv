@@ -15,6 +15,7 @@ libSDL2*.dylib	SDL2 (sdl2-compat shim)	Zlib	License text shipped
 libSDL3*.dylib	SDL3 (runtime dlopen dep of the sdl2-compat shim)	Zlib	License text shipped (Zlib.txt; same Zlib text as SDL2)
 libopenal*.dylib	openal-soft	LGPL-2.1-or-later	DYNAMIC link only (never static); text shipped; relink rights stated in NOTICE
 libfreetype*.dylib	FreeType	FTL (BSD-style, credit required)	Text shipped; credit in NOTICE
+libbrotli*.dylib	Brotli (FreeType dep; Google)	MIT	Text shipped
 libfontconfig*.dylib	Fontconfig	MIT-style (Fontconfig license)	Text shipped
 libIL*.dylib	DevIL	LGPL-2.1-or-later	DYNAMIC link only; text shipped; relink rights in NOTICE
 libogg*.dylib	libogg (Xiph)	BSD-3-Clause	Text shipped

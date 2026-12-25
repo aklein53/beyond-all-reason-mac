@@ -66,6 +66,12 @@ namespace MacPresent {
 	// SDL_GL_SwapWindow.
 	bool PresentFrame();
 
+	// Display pacing, driven by the VSync setting (CVerticalSync::SetInterval).
+	// Nonzero = pace presents to the display (every nonzero value paces at the
+	// display rate on macOS); 0 = unpaced. Effective immediately, and also
+	// honoured when called before CreateContext.
+	void SetSwapInterval(int interval);
+
 #ifdef SPRING_MAC_DIAGNOSTICS
 	// SPRING_FRAME_CAPTURE: headless verification capture of the default FBO
 	// (runs even when the actual present is suppressed)

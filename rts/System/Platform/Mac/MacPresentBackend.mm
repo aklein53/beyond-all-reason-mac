@@ -43,6 +43,8 @@
 #endif
 
 CONFIG(int, MacPresentDirect).defaultValue(1).minimumValue(0).maximumValue(1).description("macOS: present shader reads the readback ring directly from unified memory (0 = IOSurface staging path). Runtime-changeable so perf A/B legs can share one seeked process.");
+CONFIG(int, MacPresentLag).defaultValue(2).minimumValue(1).maximumValue(2).description("macOS: readback lag in frames between a frame's GPU pack and its present (1..2). Runtime-changeable.");
+CONFIG(int, MacPresentQueue).defaultValue(2).minimumValue(1).maximumValue(2).description("macOS: presents allowed in flight while display pacing is on (VSync != 0), 1..2. Runtime-changeable.");
 
 // A truly zero-copy present (render the engine FBO directly into the
 // IOSurface that Metal samples — no readback at all) is blocked on Mesa
@@ -109,27 +111,61 @@ PresentDirectObserver presentDirectObserver;
 
 // Pipelined readback depth: frames of present latency between the GPU pack
 // of a frame and its present. 2 is the certified default (IMPROVEMENTS.md);
-// diagnostics builds can override it (SPRING_MAC_PRESENT_LAG=0..3, 0 =
-// synchronous readback of the current frame: zero added latency, stalls
-// until the GPU drains — a latency-debugging tool). Likewise the GPU-pack
-// ring can only be disabled (SPRING_MAC_PRESENT_GPUPACK=0, falling back to
-// the staging ring) in diagnostics builds.
+// it is runtime-selectable as MacPresentLag (1..2). Diagnostics builds can
+// override it (SPRING_MAC_PRESENT_LAG=0..3, 0 = synchronous readback of the
+// current frame: zero added latency, stalls until the GPU drains — a
+// latency-debugging tool); the env var wins over the config. Likewise the
+// GPU-pack ring can only be disabled (SPRING_MAC_PRESENT_GPUPACK=0, falling
+// back to the staging ring) in diagnostics builds.
+std::atomic<int> presentLag = {2};
 #ifdef SPRING_MAC_DIAGNOSTICS
-const int presentLagFrames = []() -> int {
+const bool presentLagEnvSet = []() -> bool {
 	if (const char* s = getenv("SPRING_MAC_PRESENT_LAG")) {
 		const int v = atoi(s);
-		if (v >= 0 && v <= 3) return v; // 3 needs the gpu-pack ring (PP_RING=4)
+		if (v >= 0 && v <= 3) { // 3 needs the gpu-pack ring (PP_RING=4)
+			presentLag.store(v, std::memory_order_relaxed);
+			return true;
+		}
 	}
-	return 2;
+	return false;
 }();
 const bool useGpuPackRing = []() {
 	const char* s = getenv("SPRING_MAC_PRESENT_GPUPACK");
 	return s == nullptr || atoi(s) != 0;
 }();
 #else
-constexpr int  presentLagFrames = 2;
+constexpr bool presentLagEnvSet = false;
 constexpr bool useGpuPackRing   = true;
 #endif
+
+struct PresentLagObserver {
+	void ConfigNotify(const std::string& /*key*/, const std::string& value) {
+		if (!presentLagEnvSet)
+			presentLag.store(std::clamp(atoi(value.c_str()), 1, 2), std::memory_order_relaxed);
+	}
+};
+PresentLagObserver presentLagObserver;
+
+// Display pacing (VSync != 0 on macOS). paceInterval is the last value passed
+// to SetSwapInterval: any nonzero value paces presents to the display (the
+// macOS port treats every nonzero interval as 1). paceQueue is MacPresentQueue:
+// presents allowed in flight while paced.
+std::atomic<int> paceInterval = {0};
+std::atomic<int> paceQueue    = {2};
+
+void ApplyPacing()
+{
+	MacMetalPresent_SetPacing(paceInterval.load(std::memory_order_relaxed) != 0,
+	                          paceQueue.load(std::memory_order_relaxed));
+}
+
+struct PresentQueueObserver {
+	void ConfigNotify(const std::string& /*key*/, const std::string& value) {
+		paceQueue.store(std::clamp(atoi(value.c_str()), 1, 2), std::memory_order_relaxed);
+		ApplyPacing();
+	}
+};
+PresentQueueObserver presentQueueObserver;
 
 // Attach a CAMetalLayer to the SDL window's content view (before EGL sees
 // the window — prevents crashes in wsi_metal_layer_size) and return it for
@@ -286,6 +322,12 @@ int GpuCoreCount()
 namespace MacPresent {
 
 void CaptureBootDisplayModes(); // defined below (boot display-mode snapshot)
+
+void SetSwapInterval(int interval)
+{
+	paceInterval.store(interval, std::memory_order_relaxed);
+	ApplyPacing();
+}
 
 bool CreateContext(SDL_Window* window)
 {
@@ -510,7 +552,15 @@ bool CreateContext(SDL_Window* window)
 	if (configHandler != nullptr) {
 		presentDirect.store(configHandler->GetInt("MacPresentDirect"), std::memory_order_relaxed);
 		configHandler->NotifyOnChange(&presentDirectObserver, {"MacPresentDirect"});
+
+		if (!presentLagEnvSet)
+			presentLag.store(std::clamp(configHandler->GetInt("MacPresentLag"), 1, 2), std::memory_order_relaxed);
+		configHandler->NotifyOnChange(&presentLagObserver, {"MacPresentLag"});
+
+		paceQueue.store(std::clamp(configHandler->GetInt("MacPresentQueue"), 1, 2), std::memory_order_relaxed);
+		configHandler->NotifyOnChange(&presentQueueObserver, {"MacPresentQueue"});
 	}
+	ApplyPacing(); // VSync may have been set before the context existed
 
 	// Set up the manual present path now that the layer + context exist.
 	if (!MacMetalPresent_Init(metalLayer))
@@ -1043,6 +1093,43 @@ bool EnsureDirectRing(int w, int h)
 	return true;
 }
 
+// SPRING_MAC_PRESENT_STATS=1: one line per ~5 s (see TickPresentStats). Zero
+// cost when unset: nothing below runs and no clock is read.
+bool PresentStatsOn()
+{
+	static const bool s_on = (getenv("SPRING_MAC_PRESENT_STATS") != nullptr);
+	return s_on;
+}
+
+double s_statStart    = 0.0; // start of the current window (CACurrentMediaTime)
+uint64_t s_statRendered = 0; // PresentFrame calls completed in the window
+double s_gpuWaitMs    = 0.0; // time in the lag fence wait, this window
+uint64_t s_gpuWaitN   = 0;   // fence checks this window
+
+void TickPresentStats(double now)
+{
+	if (s_statStart == 0.0) {
+		s_statStart = now;
+		return;
+	}
+	const double win = now - s_statStart;
+	if (win < 5.0)
+		return;
+
+	MacMetalPresentStats st = {};
+	MacMetalPresent_DrainStats(&st);
+	LOG("[MacPresent/stats] rendered=%.1f/s shown=%.1f/s dropped=%d interval mean/p50/p95/max=%.1f/%.1f/%.1f/%.1fms input-to-glass mean/p95=%.1f/%.1fms gpu-wait mean=%.2fms",
+	    (double)s_statRendered / win, (double)st.shown / win, (int)st.dropped,
+	    st.intervalMeanMs, st.intervalP50Ms, st.intervalP95Ms, st.intervalMaxMs,
+	    st.latencyMeanMs, st.latencyP95Ms,
+	    s_gpuWaitMs / (double)std::max<uint64_t>(1, s_gpuWaitN));
+
+	s_statStart    = now;
+	s_statRendered = 0;
+	s_gpuWaitMs    = 0.0;
+	s_gpuWaitN     = 0;
+}
+
 // Pack this frame into the ring and hand the lag-frames-old slot to the Metal
 // present. Returns false (and latches dpFailed) if the path is unavailable —
 // the caller then runs the IOSurface fallback from this frame on.
@@ -1086,6 +1173,7 @@ bool DirectPresentFrame(int rdW, int rdH, GLenum readFormat, int lagFrames)
 		// stale glass. Smoothness is the product, so the wait stays; the
 		// copy removal is still a win everywhere the GPU keeps up.
 		int old = (int)((dpFrame - lagFrames) % DP_RING);
+		const double tWait = PresentStatsOn() ? CACurrentMediaTime() : 0.0;
 		if (dpFence[old] != nullptr &&
 		    glClientWaitSync(dpFence[old], GL_SYNC_FLUSH_COMMANDS_BIT, 0) == GL_TIMEOUT_EXPIRED) {
 			static uint64_t fenceWaits = 0;
@@ -1110,6 +1198,10 @@ bool DirectPresentFrame(int rdW, int rdH, GLenum readFormat, int lagFrames)
 					}
 				}
 			}
+		}
+		if (tWait > 0.0) {
+			s_gpuWaitMs += (CACurrentMediaTime() - tWait) * 1000.0;
+			++s_gpuWaitN;
 		}
 		if (old >= 0)
 			presented = MacMetalPresent_PresentPixelBuffer(dpMap[old], dpAllocBytes, rdW, rdH,
@@ -1136,6 +1228,18 @@ bool PresentFrame()
 	// SDL swap
 	if (eglDpy == EGL_NO_DISPLAY || eglSfc == EGL_NO_SURFACE)
 		return false;
+
+	// Input stamps. The engine polls input right after SwapBuffers returns, so
+	// the frame packed by this call was driven by the input sample taken at the
+	// end of the previous call (s_lastFrameStart). The stamp travels with that
+	// frame to the present that shows it, lagFrames calls later.
+	static double   s_lastFrameStart = 0.0;
+	static double   s_inputT[8]      = { 0.0 };
+	static uint64_t s_call           = 0;
+	const uint64_t  call             = s_call++;
+	const int       lagFrames        = presentLag.load(std::memory_order_relaxed);
+	s_inputT[call & 7] = s_lastFrameStart;
+	MacMetalPresent_SetPresentInputTime(call >= (uint64_t)lagFrames ? s_inputT[(call - lagFrames) & 7] : 0.0);
 
 	// self-heal the borderless-fullscreen frame after async display-mode
 	// restores (see EnforceBorderlessFullscreenFrame): cheap periodic check,
@@ -1197,8 +1301,8 @@ bool PresentFrame()
 	const bool directWanted = (presentDirect.load(std::memory_order_relaxed) != 0);
 
 	bool directDone = false;
-	if (!wantLegacy && directWanted && presentLagFrames > 0) {
-		directDone = DirectPresentFrame(rdW, rdH, readFormat, presentLagFrames);
+	if (!wantLegacy && directWanted && lagFrames > 0) {
+		directDone = DirectPresentFrame(rdW, rdH, readFormat, lagFrames);
 		static bool loggedFallback = false;
 		if (!directDone && !loggedFallback) {
 			LOG_L(L_WARNING, "[MacPresent] direct pixel-buffer path unavailable — using IOSurface fallback");
@@ -1228,7 +1332,7 @@ bool PresentFrame()
 
 	if (directDone) {
 		// presented above; nothing further to do this frame
-	} else if (ioBase != nullptr && useGpuPackRing && presentLagFrames > 0 && EnsureGpuPackRing(rdW, rdH)) {
+	} else if (ioBase != nullptr && useGpuPackRing && lagFrames > 0 && EnsureGpuPackRing(rdW, rdH)) {
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 
 		// queue this frame's GPU pack into the ring (CPU-non-blocking)
@@ -1242,8 +1346,8 @@ bool PresentFrame()
 
 		// map the lag-frames-old slot (idle linear buffer: instant map,
 		// no GPU round-trip) and copy into the IOSurface
-		if (ppFrame >= presentLagFrames) {
-			const int old = (int)((ppFrame - presentLagFrames) % PP_RING);
+		if (ppFrame >= lagFrames) {
+			const int old = (int)((ppFrame - lagFrames) % PP_RING);
 			glBindBuffer(GL_PIXEL_PACK_BUFFER, ppPBO[old]);
 			const GLsizeiptr nBytes = (GLsizeiptr)rdW * (GLsizeiptr)rdH * 4;
 			if (void* mapped = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, nBytes, GL_MAP_READ_BIT)) {
@@ -1286,7 +1390,7 @@ bool PresentFrame()
 			}
 		}
 #endif
-	} else if (ioBase != nullptr && presentLagFrames > 0 && EnsureStagingRing(rdW, rdH)) {
+	} else if (ioBase != nullptr && lagFrames > 0 && EnsureStagingRing(rdW, rdH)) {
 		const int cur = (int)(rbFrame % RB_RING);
 		// queue this frame's blit into the ring
 		glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
@@ -1296,10 +1400,10 @@ bool PresentFrame()
 		                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
 		glFlush(); // submit the batch so the blit executes during this frame
 
-		if (rbFrame >= presentLagFrames) {
+		if (rbFrame >= lagFrames) {
 			// read back the `lag`-frames-old slot — its GPU work is done,
 			// so the driver's synchronous-map fallback returns immediately
-			const int old = (int)((rbFrame - presentLagFrames) % RB_RING);
+			const int old = (int)((rbFrame - lagFrames) % RB_RING);
 			glBindFramebuffer(GL_READ_FRAMEBUFFER, rbFBO[old]);
 			const int rowPixels = static_cast<int>(ioRowBytes / 4);
 			if (rowPixels != rdW)
@@ -1403,6 +1507,15 @@ bool PresentFrame()
 	// so pump events here to let CoreAnimation actually composite the
 	// presented drawable — including during the single-threaded load.
 	SDL_PumpEvents();
+
+	// Display pacing: hold the main thread until the present queue has room.
+	// This is before the next input poll, so input is sampled after the wait.
+	MacMetalPresent_PaceWait();
+	s_lastFrameStart = MacMetalPresent_FrameStart();
+	if (PresentStatsOn()) {
+		++s_statRendered;
+		TickPresentStats(s_lastFrameStart);
+	}
 	return true;
 }
 

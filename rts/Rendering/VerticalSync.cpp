@@ -54,7 +54,13 @@ void CVerticalSync::ConfigNotify(const std::string& key, const std::string& valu
 void CVerticalSync::Toggle()
 {
 	// no-arg switch, select smallest interval
-	switch (std::clamp(SDL_GL_GetSwapInterval(), -1, 1)) {
+	#ifdef __APPLE__
+	// SDL's interval is never set on macOS (see SetInterval)
+	const int curInterval = interval;
+	#else
+	const int curInterval = SDL_GL_GetSwapInterval();
+	#endif
+	switch (std::clamp(curInterval, -1, 1)) {
 		case -1: { SetInterval( 0); } break;
 		case  0: { SetInterval(+1); } break;
 		case +1: { SetInterval(-1); } break;

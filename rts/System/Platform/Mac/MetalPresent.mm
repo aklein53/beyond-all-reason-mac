@@ -389,7 +389,9 @@ static void StatDropped()
 static uint64_t PaceTake(bool& tokened)
 {
 	std::lock_guard<std::mutex> lk(g_paceMutex);
-	tokened = g_paceOn.load(std::memory_order_relaxed);
+	// No tokens while suspended: presents that never land would pile up and make
+	// the first wait after resuming time out again.
+	tokened = g_paceOn.load(std::memory_order_relaxed) && !g_paceSuspended;
 	if (tokened)
 		++g_paceInFlight;
 	return g_paceGen;
@@ -412,7 +414,7 @@ static void OnPresented(CFTimeInterval presentedT, CFTimeInterval inputT, uint64
 		std::lock_guard<std::mutex> lk(g_paceMutex);
 		if (tokened && gen == g_paceGen && g_paceInFlight > 0)
 			--g_paceInFlight;
-		// any present reaching the glass ends a suspension
+		// any handler firing, shown or not, ends a suspension
 		g_paceSuspended = false;
 		g_paceCV.notify_all();
 	}

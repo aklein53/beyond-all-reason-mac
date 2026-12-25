@@ -47,8 +47,8 @@ reducing what is drawn.
     flips while compositing);
   - reads go through a PBO ring on Mesa's GPU-pack path (a compute-shader
     pack into a linear buffer; mapping an idle linear buffer needs no GPU
-    round-trip) with a 2-frame pipeline (the lag/pack-path overrides are
-    diagnostics-build-only knobs; releases pin the certified defaults);
+    round-trip) with a 2-frame pipeline (1 frame while display-paced,
+    see section 8; the pack-path override is a diagnostics-build-only knob);
   - the discovery tool was a 200-line standalone GL readback benchmark;
     the gating requirements (pack buffer bound + non-swizzling format
     pair) are documented for other zink-on-Metal consumers.  [upstream candidate — st/readpixels perf warning or swizzle-capable pack shader]
@@ -148,15 +148,16 @@ reducing what is drawn.
   presented handler (not command-buffer completion). It is capped at 100 ms,
   then pacing is suspended until a present lands, so an occluded window or
   sleeping display never stalls the simulation. Any nonzero `VSync` paces at
-  the display rate. `VSync` 0 is unchanged. `MacPresentQueue` sets how many
+  the display rate. `VSync` 0 is unchanged. The engine default is -1, so pacing is on unless
+  a player turns VSync off. `MacPresentQueue` sets how many
   presents may be in flight, and `MacPresentLag` sets the readback lag.
   `SPRING_MAC_PRESENT_STATS=1` prints the pacing outcome to stderr.
-- **Result:** M5 MacBook Air, 60 Hz panel, one replay, first ~110 s of the
-  match, input poll to glass as reported by the presented handler:
+- **Result:** M5 MacBook Air, 60 Hz panel, one skirmish replay (~5 min; the
+  last row ~110 s only), input poll to glass as reported by the presented handler:
 
   | Setting | Rendered | Shown | Input to glass |
   |---|---|---|---|
-  | `VSync` 0, lag 2 (old behavior) | 77-126/s | 60/s | 85-96 ms |
+  | `VSync` 0, lag 2 (old behavior) | 70-128/s | ~60/s | 85-100 ms |
   | paced, lag 2, queue 2 | 60/s | 60/s | 66 ms |
   | paced, lag 1, queue 2 (default) | 60/s | 60/s | 50 ms |
   | paced, lag 1, queue 1 | 30/s | 30/s | 66 ms |

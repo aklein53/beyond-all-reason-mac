@@ -110,7 +110,9 @@ struct PresentDirectObserver {
 PresentDirectObserver presentDirectObserver;
 
 // Pipelined readback depth: frames of present latency between the GPU pack
-// of a frame and its present. 1 is the default (IMPROVEMENTS.md section 8);
+// of a frame and its present. 1 is the default (IMPROVEMENTS.md section 8) and
+// applies while paced; unpaced frames always use 2, so an uncapped CPU never
+// serializes on the previous frame's pack;
 // it is runtime-selectable as MacPresentLag (1..2). Diagnostics builds can
 // override it (SPRING_MAC_PRESENT_LAG=0..3, 0 = synchronous readback of the
 // current frame: zero added latency, stalls until the GPU drains — a
@@ -1238,7 +1240,9 @@ bool PresentFrame()
 	static double   s_inputT[8]      = { 0.0 };
 	static uint64_t s_call           = 0;
 	const uint64_t  call             = s_call++;
-	const int       lagFrames        = presentLag.load(std::memory_order_relaxed);
+	const int       cfgLag           = presentLag.load(std::memory_order_relaxed);
+	const bool      paced            = (paceInterval.load(std::memory_order_relaxed) != 0);
+	const int       lagFrames        = (paced || presentLagEnvSet) ? cfgLag : std::max(cfgLag, 2);
 	s_inputT[call & 7] = s_lastFrameStart;
 	MacMetalPresent_SetPresentInputTime(call >= (uint64_t)lagFrames ? s_inputT[(call - lagFrames) & 7] : 0.0);
 

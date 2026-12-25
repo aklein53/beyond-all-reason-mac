@@ -8,6 +8,10 @@
 #include "System/Config/ConfigHandler.h"
 #include "System/Log/ILog.h"
 
+#if defined(__APPLE__) && !defined(HEADLESS)
+#include "System/Platform/Mac/MacPresentBackend.h"
+#endif
+
 #include <SDL_video.h>
 
 static constexpr int MAX_ADAPTIVE_INTERVAL = -6;
@@ -69,6 +73,19 @@ void CVerticalSync::SetInterval(int i)
 	configHandler->Set("VSync", interval = i);
 
 	#if defined HEADLESS
+	return;
+	#elif defined(__APPLE__)
+	// macOS: the GL context is a surfaceless pbuffer, so SDL_GL_SetSwapInterval
+	// cannot pace anything. The manual Metal present path paces instead
+	// (MacPresent::SetSwapInterval). Every nonzero interval paces at the display
+	// rate; BAR's idle limiter's 2 and 4 both become 1 here.
+	MacPresent::SetSwapInterval(interval);
+	if (interval != 0) {
+		LOG("[VSync::%s] interval=%d (display-paced)%s", __func__, interval,
+		    (interval == 1 || interval == -1) ? "" : " — macOS paces at the display rate");
+	} else {
+		LOG("[VSync::%s] interval=%d (disabled)", __func__, interval);
+	}
 	return;
 	#endif
 

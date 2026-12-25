@@ -1117,7 +1117,9 @@ void TickPresentStats(double now)
 
 	MacMetalPresentStats st = {};
 	MacMetalPresent_DrainStats(&st);
-	LOG("[MacPresent/stats] rendered=%.1f/s shown=%.1f/s dropped=%d interval mean/p50/p95/max=%.1f/%.1f/%.1f/%.1fms input-to-glass mean/p95=%.1f/%.1fms gpu-wait mean=%.2fms",
+	// stderr, not LOG: the log backend collapses lines that differ only in their
+	// numbers, which is every line after the first here.
+	fprintf(stderr, "[MacPresent/stats] rendered=%.1f/s shown=%.1f/s dropped=%d interval mean/p50/p95/max=%.1f/%.1f/%.1f/%.1fms input-to-glass mean/p95=%.1f/%.1fms gpu-wait mean=%.2fms\n",
 	    (double)s_statRendered / win, (double)st.shown / win, (int)st.dropped,
 	    st.intervalMeanMs, st.intervalP50Ms, st.intervalP95Ms, st.intervalMaxMs,
 	    st.latencyMeanMs, st.latencyP95Ms,

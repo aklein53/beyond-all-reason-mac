@@ -150,7 +150,7 @@ reducing what is drawn.
   sleeping display never stalls the simulation. Any nonzero `VSync` paces at
   the display rate. `VSync` 0 is unchanged. `MacPresentQueue` sets how many
   presents may be in flight, and `MacPresentLag` sets the readback lag.
-  `SPRING_MAC_PRESENT_STATS=1` logs the pacing outcome.
+  `SPRING_MAC_PRESENT_STATS=1` prints the pacing outcome to stderr.
 - **Result:** not yet measured. Defaults and the before/after numbers are
   pending the benchmark runs.
 
